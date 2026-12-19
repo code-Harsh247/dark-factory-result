@@ -9,6 +9,7 @@ the score the measuring code would give: 100 * (start - loss) / start, floored a
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import importlib
 import json
 import pathlib
@@ -68,6 +69,30 @@ def run(world, quarter, policy, audit=False, stage=2):
     return played.result.loss, service.slowest
 
 
+def one(args, seed: int) -> tuple:
+    """(seed, starting-policy loss, policy loss, slowest answer) of one quarter."""
+    sys.path.insert(0, args.world)
+    world = importlib.import_module(f"world_{args.stage}")
+    sizes = {}
+    if args.size == "largest":
+        big = world.largest()
+        sizes = {k: big[k] for k in ("deployments", "teams", "packages", "advisories", "days")}
+    quarter = world.make_quarter(seed, **sizes)
+    if args.slots is not None:
+        for events in quarter["days"]:
+            events["slots"] = args.slots
+    cache = pathlib.Path(args.cache) if args.cache else None
+    known = json.loads(cache.read_text()) if cache and cache.is_file() else {}
+    name = f"{args.stage}/{args.size}/{args.slots}/{seed}"
+    start = known.get(name)
+    if start is None:
+        start, _ = run(world, json.loads(json.dumps(quarter)), {"name": "baseline"},
+                       stage=args.stage)
+    loss, slowest = run(world, json.loads(json.dumps(quarter)), json.loads(args.policy),
+                        args.audit, args.stage)
+    return seed, name, start, loss, slowest
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--world", required=True)
@@ -77,29 +102,26 @@ def main() -> int:
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--slots", type=int, default=None, help="override every day's slots")
     parser.add_argument("--stage", type=int, default=2)
+    parser.add_argument("--jobs", type=int, default=1, help="quarters played at once")
+    parser.add_argument("--cache", default="", help="JSON file keeping starting-policy losses")
     args = parser.parse_args()
-    sys.path.insert(0, args.world)
-    world = importlib.import_module(f"world_{args.stage}")
-    policy = json.loads(args.policy)
+    seeds = seeds_of(args.seeds)
+    if args.jobs > 1:
+        with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
+            results = list(pool.map(one, [args] * len(seeds), seeds))
+    else:
+        results = [one(args, seed) for seed in seeds]
     scores = []
-    for seed in seeds_of(args.seeds):
-        sizes = world.largest() if args.size == "largest" else {}
-        if sizes:
-            sizes = {"deployments": sizes["deployments"], "teams": sizes["teams"],
-                     "packages": sizes["packages"], "advisories": sizes["advisories"],
-                     "days": sizes["days"]}
-        quarter = world.make_quarter(seed, **sizes)
-        if args.slots is not None:
-            for events in quarter["days"]:
-                events["slots"] = args.slots
-        start, _ = run(world, json.loads(json.dumps(quarter)), {"name": "baseline"},
-                       stage=args.stage)
-        loss, slowest = run(world, json.loads(json.dumps(quarter)), policy, args.audit,
-                            args.stage)
+    cache = pathlib.Path(args.cache) if args.cache else None
+    known = json.loads(cache.read_text()) if cache and cache.is_file() else {}
+    for seed, name, start, loss, slowest in results:
+        known[name] = start
         score = round(100 * min(1.0, max(0.0, (start - loss) / start)), 1)
         scores.append(score)
         print(f"seed {seed}: start {start} loss {loss} score {score} slowest {slowest:.3f}s",
               flush=True)
+    if cache:
+        cache.write_text(json.dumps(known, sort_keys=True))
     print(f"mean score {sum(scores) / len(scores):.2f} over {len(scores)} seeds")
     return 0
 

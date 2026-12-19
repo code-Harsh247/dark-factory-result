@@ -12,18 +12,22 @@ exposure.
 The default policy ("pool") values every (deployment, package, version) by the weight it
 removes, as stage 1 did. It then fills the slots greedily by value per slot. A slot is either
 one plain upgrade or one (package, version) group, which carries every deployment it improves.
-Spare slots go to proactive upgrades of lagging packages.
+Between groups of equal value the newest version wins. Spare slots go to proactive upgrades
+of lagging packages, and deployments join an open group for free when no known advisory
+covers its version. `factory/stage-2/attempts.md` records how these choices were measured.
 """
 from __future__ import annotations
 
 import bisect
 import heapq
+import math
 
 from .rules import EXPLOITED, OVERDUE, fix_by, inside, weight
 from .versions import split_key
 
 DEFAULT = {"name": "pool", "alpha": 0.25, "exploit": 0.0, "cap": 7, "span": 7, "behind": 3,
-           "proactive": True, "free_join": True}
+           "proactive": True, "free_join": True, "hazard": 0.0, "newest": True,
+           "bonus": 0.0}
 
 HIGHEST = "\U0010ffff"
 
@@ -120,17 +124,31 @@ def baseline(svc, day: int, slots: int) -> list:  # pylint: disable=too-many-loc
     return upgrades
 
 
-def _value(criticality, advisory, due, day, horizon, exploit) -> float:
+def _value(criticality, advisory, due, day, horizon, exploit, hazard=0.0) -> float:  # pylint: disable=too-many-arguments,too-many-positional-arguments
     """The weight an exposure to `advisory` with fix-by `due` holds over `horizon` days from
-    `day` on, with an unflagged advisory's exploitation expected at rate `exploit` × its
-    likelihood."""
+    `day` on. An unflagged advisory may be flagged later: with `exploit`, at rate `exploit` ×
+    its likelihood per day; with `hazard`, by `hazard` × the chance it is first exploited by
+    then, given it is not yet. That chance is the likelihood per mille, spread over the days
+    after publication with a mean of about ten."""
     total = 0.0
     flagged = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
+    base = criticality * advisory["severity"]
+    share = advisory["likelihood"] / 1000
+    published = advisory["published_day"]
+    if hazard and not flagged:
+        before = share * (1 - math.exp(-max(0, day - published) / 10))
+        unflagged = max(1e-9, 1 - before)
     for ahead in range(horizon):
         at = day + ahead
-        factor = EXPLOITED if flagged else 1 + (EXPLOITED - 1) * min(
-            1.0, exploit * advisory["likelihood"] / 1000 * (ahead + 1))
-        total += criticality * advisory["severity"] * factor * (OVERDUE if at > due else 1)
+        if flagged:
+            factor = EXPLOITED
+        elif hazard:
+            by = share * (1 - math.exp(-max(0, at - published) / 10))
+            factor = 1 + (EXPLOITED - 1) * hazard * max(0.0, by - before) / unflagged
+        else:
+            factor = 1 + (EXPLOITED - 1) * min(
+                1.0, exploit * advisory["likelihood"] / 1000 * (ahead + 1))
+        total += base * factor * (OVERDUE if at > due else 1)
     return total
 
 
@@ -159,7 +177,8 @@ def options(svc, day: int, deployments: list, p: dict) -> dict:  # pylint: disab
                 e = _held.get(advisory_id)
                 advisory = advisories[advisory_id]
                 due = e["fix_by"] if e is not None else fix_by(day, advisory["severity"])
-                _c[advisory_id] = _value(_crit, advisory, due, day, _h, p["exploit"])
+                _c[advisory_id] = _value(_crit, advisory, due, day, _h, p["exploit"],
+                                         p["hazard"])
             return _c[advisory_id]
 
         for key in sorted(packages):
@@ -169,12 +188,14 @@ def options(svc, day: int, deployments: list, p: dict) -> dict:  # pylint: disab
             versions, covers, opened = svc.sorted_releases[key], coverage(svc, key), packages[key]
             now = sum(worth(a) for a in opened)
             choices = {}
-            for index in indexes:
+            last = max(1, len(indexes) - 1)
+            for position, index in enumerate(indexes):
                 cover = covers[index]
                 if all(a in cover for a in opened):
                     continue                        # closes nothing
                 at, version = versions[index]
-                choices[at] = ((now - sum(worth(a) for a in cover)) * scale, version)
+                gain = now - sum(worth(a) for a in cover) + p["bonus"] * now * position / last
+                choices[at] = (gain * scale, version)
             if choices:
                 found[(deployment_id, key)] = choices
     return found
@@ -247,7 +268,7 @@ def pooled(svc, day: int, slots: int, p: dict) -> list:  # pylint: disable=too-m
         return plan_.current((d, key))
 
     for key in sorted(by_key):
-        for at in sorted(by_key[key]):
+        for at in sorted(by_key[key], reverse=p["newest"]):
             gain = marginal(key, at)
             if gain > 0:
                 heap.append((-gain, count, "group", (key, at), stamp[key]))

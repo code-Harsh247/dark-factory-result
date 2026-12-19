@@ -1,11 +1,12 @@
 """Play one simulated quarter against a running service over HTTP and audit it.
 
-    python tools/http_quarter.py --world <folder holding world_1.py> --url http://127.0.0.1:18080 \
-        --seed 3 [--restart-container NAME --restart-day 40] [--size largest]
+    python tools/http_quarter.py --world <folder holding world_2.py> --url http://127.0.0.1:18080 \
+        --seed 3 [--restart-container NAME --restart-day 40] [--size largest] [--stage 2]
 """
 from __future__ import annotations
 
 import argparse
+import importlib
 import subprocess
 import sys
 import time
@@ -19,13 +20,14 @@ def main() -> int:
     parser.add_argument("--size", default="default", choices=("default", "largest"))
     parser.add_argument("--restart-container")
     parser.add_argument("--restart-day", type=int, default=30)
+    parser.add_argument("--stage", type=int, default=2)
     args = parser.parse_args()
     sys.path.insert(0, args.world)
-    import world_1 as world  # pylint: disable=import-outside-toplevel
+    world = importlib.import_module(f"world_{args.stage}")
     sizes = world.largest() if args.size == "largest" else {}
     quarter = world.make_quarter(args.seed, **sizes)
     http = world.Http(args.url)
-    played = world.World(quarter, http)
+    played = world.World(quarter, http, args.stage)
     started = time.monotonic()
     while not played.finished():
         if args.restart_container and played.day == args.restart_day:

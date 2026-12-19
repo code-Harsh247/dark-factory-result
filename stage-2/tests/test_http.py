@@ -121,3 +121,38 @@ def test_concurrent_and_killed(server):
         stale = post(c, "/releases", "feed", {"package": "libz", "version": "3.0.0", "day": 0},
                      "late")
         assert (stale.status_code, stale.json()["error"]["code"]) == (409, "stale_time")
+
+
+def test_dashboard_page_and_stage_2_state_survive_a_kill(server):
+    proc, url = server
+    with httpx.Client(base_url=url, timeout=10) as c:
+        page = c.get("/dashboard")
+        assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+        assert 'data-testid="dashboard-open"' in page.text
+        assert c.post("/_test/reset", json=FLEET).status_code == 204
+        for i, v in enumerate(("1.0", "1.1", "1.2")):
+            assert post(c, "/releases", "feed", {"ecosystem": "heron", "package": "libz",
+                                                 "version": v, "day": 0}, f"r{i}").status_code == 201
+        assert post(c, "/advisories", "feed", {
+            "advisory_id": "A1", "ecosystem": "heron", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "1.1"}], "severity": 80,
+            "likelihood": 10, "day": 0}, "a1").status_code == 201
+        for i in range(3):
+            assert post(c, f"/deployments/d{i}/scans", "scanner", {"day": 0, "packages": [
+                {"ecosystem": "heron", "package": "libz", "version": "1.0.0"}]},
+                f"s{i}").status_code == 200
+        yank = post(c, "/yanks", "feed", {"ecosystem": "heron", "package": "libz",
+                                          "version": "1.2.0", "day": 0}, "y1")
+        assert yank.status_code == 200 and yank.json()["yank"]["version"] == "1.2"
+        freeze = post(c, "/freezes", "ops", {"deployment_id": "d1", "from": 0, "until": 2,
+                                             "day": 0}, "f1")
+        assert freeze.status_code == 201
+    if proc is not None:
+        proc.kill()
+        proc.start()
+    with httpx.Client(base_url=url, timeout=10) as c:
+        assert post(c, "/yanks", "feed", {"ecosystem": "heron", "package": "libz",
+                                          "version": "1.2.0", "day": 0}, "y1").json() == yank.json()
+        plan = post(c, "/plans", "ops", {"day": 0, "slots": 1}, "p0").json()["plan"]
+        moved = sorted((u["deployment_id"], u["version"]) for u in plan["upgrades"])
+        assert moved == [("d0", "1.1"), ("d2", "1.1")]      # d1 is frozen; 1.2 is yanked
