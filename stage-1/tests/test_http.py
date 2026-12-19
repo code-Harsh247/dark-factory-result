@@ -1,0 +1,121 @@
+"""The service over HTTP as a separate process: health, concurrency, and a kill without
+shutdown followed by a start on the same data folder.
+
+Runs against $EXPOSURE_URL when it is set (for example a container started from the
+Dockerfile); otherwise starts `python -m app.main` itself."""
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import time
+
+import httpx
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FLEET = {
+    "teams": [{"team_id": "t1", "token": "tok-t1"}],
+    "deployments": [{"deployment_id": f"d{i}", "team_id": "t1", "criticality": 1 + i % 5,
+                     "windows": [0, 1, 2, 3, 4, 5, 6]} for i in range(60)],
+    "feed_token": "feed", "scanner_token": "scanner", "ops_token": "ops",
+}
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_health(url: str, limit: float = 60) -> None:
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"{url}/health", timeout=2).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError("no /health")
+
+
+class Proc:
+    def __init__(self, folder: pathlib.Path):
+        self.port, self.folder, self.proc = free_port(), folder, None
+        self.url = f"http://127.0.0.1:{self.port}"
+
+    def start(self):
+        env = {**os.environ, "PORT": str(self.port), "DATA_DIR": str(self.folder)}
+        self.proc = subprocess.Popen([sys.executable, "-m", "app.main"], cwd=ROOT, env=env)  # pylint: disable=consider-using-with
+        wait_health(self.url)
+
+    def kill(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+@pytest.fixture
+def server(tmp_path):
+    if os.environ.get("EXPOSURE_URL"):
+        yield None, os.environ["EXPOSURE_URL"].rstrip("/")
+        return
+    proc = Proc(tmp_path / "data")
+    proc.start()
+    yield proc, proc.url
+    proc.kill()
+
+
+def post(client, path, token, body, key):
+    return client.post(path, json=body, headers={"Authorization": f"Bearer {token}",
+                                                 "Idempotency-Key": key})
+
+
+def test_concurrent_and_killed(server):
+    proc, url = server
+    with httpx.Client(base_url=url, timeout=10) as c:
+        assert c.post("/_test/reset", json=FLEET).status_code == 204
+        assert post(c, "/releases", "feed", {"package": "libz", "version": "1.0.0", "day": 0},
+                    "r0").status_code == 201
+        assert post(c, "/releases", "feed", {"package": "libz", "version": "2.0.0", "day": 0},
+                    "r1").status_code == 201
+        assert post(c, "/advisories", "feed", {
+            "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "2.0.0"}], "severity": 80,
+            "likelihood": 10, "day": 0}, "a1").status_code == 201
+
+    def scan(i):
+        with httpx.Client(base_url=url, timeout=5) as one:
+            started = time.monotonic()
+            r = post(one, f"/deployments/d{i}/scans", "scanner",
+                     {"day": 1, "packages": [{"package": "libz", "version": "1.0.0"}]}, f"s{i}")
+            again = post(one, f"/deployments/d{i}/scans", "scanner",
+                         {"day": 1, "packages": [{"package": "libz", "version": "1.0.0"}]},
+                         f"s{i}")
+            return r.status_code, again.status_code, r.json() == again.json(), \
+                time.monotonic() - started
+
+    with concurrent.futures.ThreadPoolExecutor(50) as pool:
+        results = list(pool.map(scan, range(60)))
+    assert all(r[:3] == (200, 200, True) for r in results)
+    assert max(r[3] for r in results) < 2.0
+
+    with httpx.Client(base_url=url, timeout=10) as c:
+        plan = post(c, "/plans", "ops", {"day": 1, "slots": 10}, "p1")
+        assert plan.status_code == 201 and len(plan.json()["plan"]["upgrades"]) == 10
+        summary = c.get("/summary", headers={"Authorization": "Bearer ops"}).json()
+        assert summary["open_exposures"] == 60
+    if proc is None:
+        return
+    proc.kill()
+    proc.start()
+    with httpx.Client(base_url=url, timeout=10) as c:
+        again = post(c, "/plans", "ops", {"day": 1, "slots": 10}, "p1")
+        assert (again.status_code, again.json()) == (201, plan.json())
+        assert c.get("/summary", headers={"Authorization": "Bearer ops"}).json() == summary
+        stale = post(c, "/releases", "feed", {"package": "libz", "version": "3.0.0", "day": 0},
+                     "late")
+        assert (stale.status_code, stale.json()["error"]["code"]) == (409, "stale_time")
