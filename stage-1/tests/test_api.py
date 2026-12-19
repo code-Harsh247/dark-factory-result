@@ -1,9 +1,12 @@
-"""Unit checks of the service, in process, against the stage-1 requirements."""
+"""Unit checks of the service, in process, against the stage-1 requirements: the API,
+boundary values, and an independent check of every plan against rules 3 and 4 of spec §1
+on random fleets."""
 from __future__ import annotations
 
 import itertools
 import json
 import pathlib
+import random
 import sys
 
 import pytest
@@ -11,6 +14,7 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from app.core import Service  # noqa: E402
+from app.rules import parse_version  # noqa: E402
 from app.store import Store  # noqa: E402
 
 FLEET = {
@@ -407,3 +411,258 @@ def test_export_import(api, tmp_path):
     tampered["state"]["day"] = 99
     assert code(other.call("POST", "/_test/import", body=tampered)) == (422, "validation_failed")
     assert other.get("/summary", "ops")[1]["day"] == 3
+
+
+def reset(api, body):
+    return api.call("POST", "/_test/reset", body=body)
+
+
+def fleet_with(**deployment):
+    body = json.loads(json.dumps(FLEET))
+    body["deployments"][0].update(deployment)
+    return body
+
+
+# ---- ids and names (R6) ------------------------------------------------------------------
+
+def test_ids_of_64_characters_are_valid(api):
+    long_id = "D" * 64
+    body = json.loads(json.dumps(FLEET))
+    body["teams"][0]["team_id"] = "T" * 64
+    body["deployments"][0].update(deployment_id=long_id, team_id="T" * 64)
+    body["deployments"][2]["team_id"] = "T" * 64
+    assert reset(api, body)[0] == 204
+    assert api.get(f"/deployments/{long_id}", "ops")[0] == 200
+    assert advise(api, advisory_id="A" * 64)[0] == 201
+    assert release(api, "1.0.0", package="p" * 64)[0] == 201
+
+
+def test_ids_of_65_characters_are_invalid(api):
+    assert code(reset(api, fleet_with(deployment_id="D" * 65))) == (422, "validation_failed")
+    assert code(advise(api, advisory_id="A" * 65)) == (422, "validation_failed")
+    assert code(release(api, "1.0.0", package="p" * 65)) == (422, "validation_failed")
+    assert code(advise(api, advisory_id="A/1")) == (422, "validation_failed")
+    assert code(release(api, "1.0.0", package="-libz")) == (422, "validation_failed")
+
+
+# ---- JSON (R7) ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_non_json_constants_are_refused(api, constant):
+    raw = ('{"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": %s, '
+           '"fixed": "1.2.0"}], "severity": 50, "likelihood": 10, "day": 0}' % constant).encode()
+    assert code(api.call("POST", "/advisories", "feed", raw=raw)) == (422, "validation_failed")
+    raw = b'{"package": "libz", "version": "1.0.0", "day": %s}' % constant.encode()
+    assert code(api.call("POST", "/releases", "feed", raw=raw)) == (422, "validation_failed")
+    assert code(api.get("/advisories/A1", "ops")) == (404, "not_found")
+
+
+def test_float_day_is_refused(api):
+    assert code(api.post("/releases", "feed", {"package": "libz", "version": "1.0.0",
+                                               "day": 1.0})) == (422, "validation_failed")
+
+
+# ---- reset values (R8) -------------------------------------------------------------------
+
+@pytest.mark.parametrize("change", [{"criticality": 0}, {"criticality": 6},
+                                    {"criticality": True}, {"criticality": "3"},
+                                    {"windows": []}, {"windows": [7]}, {"windows": [-1]},
+                                    {"windows": [0, 0]}, {"windows": "0"}])
+def test_reset_refuses_bad_deployment_values(api, change):
+    assert code(reset(api, fleet_with(**change))) == (422, "validation_failed")
+
+
+@pytest.mark.parametrize("change", [{"criticality": 1}, {"criticality": 5},
+                                    {"windows": [6]}, {"windows": [6, 0, 3]}])
+def test_reset_takes_boundary_values(api, change):
+    assert reset(api, fleet_with(**change))[0] == 204
+    record = api.get("/deployments/d1", "ops")[1]["deployment"]
+    assert {k: record[k] for k in change} == change
+
+
+def test_changes_refuse_bad_values(api):
+    for body in ({"day": 0, "criticality": 0}, {"day": 0, "criticality": 6},
+                 {"day": 0, "windows": []}, {"day": 0, "criticality": 3, "x": 1}):
+        assert code(api.post("/deployments/d1/changes", "ops", body)) == \
+            (422, "validation_failed"), body
+
+
+# ---- advisory ranges (R5, R12, R18) ------------------------------------------------------
+
+def test_ten_ranges_are_accepted_and_eleven_refused(api):
+    ten = [{"introduced": f"{i}.0.0", "fixed": f"{i}.1.0"} for i in range(10)]
+    assert advise(api, advisory_id="A10", ranges=ten)[0] == 201
+    eleven = [{"introduced": f"{i}.0.0", "fixed": f"{i}.1.0"} for i in range(11)]
+    assert code(advise(api, advisory_id="A11", ranges=eleven)) == (422, "validation_failed")
+    assert code(api.get("/advisories/A11", "ops")) == (404, "not_found")
+
+
+def test_every_range_of_an_advisory_counts(api):
+    for v in ("1.0.0", "2.0.0", "2.5.0", "3.0.0"):
+        release(api, v)
+    ranges = [{"introduced": None, "fixed": "1.5.0"}, {"introduced": "2.0.0", "fixed": "2.5.0"},
+              {"introduced": "3.0.0", "fixed": None}]
+    advise(api, ranges=ranges)
+    scan(api, "d1", libz="2.0.0")          # inside the second range only
+    scan(api, "d2", libz="3.0.0")          # inside the third range only
+    scan(api, "d3", libz="2.5.0")          # between ranges: fixed is exclusive
+    rows = api.get("/exposures", "ops")[1]["exposures"]
+    assert [(r["deployment_id"], r["version"]) for r in rows] == [("d1", "2.0.0"),
+                                                                  ("d2", "3.0.0")]
+    # publication also checks every range
+    advise(api, advisory_id="A2", ranges=[{"introduced": "9.0.0", "fixed": "9.1.0"},
+                                          {"introduced": "2.5.0", "fixed": "3.0.0"}])
+    rows = api.get("/exposures?deployment_id=d3", "ops")[1]["exposures"]
+    assert [r["advisory_id"] for r in rows] == ["A2"]
+
+
+def test_range_endpoints(api):
+    for v in ("1.0.0", "1.2.0"):
+        release(api, v)
+    advise(api, ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}])
+    scan(api, "d1", libz="1.0.0")          # introduced is inclusive
+    scan(api, "d2", libz="1.2.0")          # fixed is exclusive
+    rows = api.get("/exposures", "ops")[1]["exposures"]
+    assert [r["deployment_id"] for r in rows] == ["d1"]
+
+
+# ---- paging (R19) ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("count,limit", [(1, 1), (3, 3), (2, 1), (5, 2), (100, 100), (101, 100)])
+def test_has_more_is_exact(api, count, limit):
+    release(api, "1.0.0")
+    scan(api, "d1", libz="1.0.0")
+    for i in range(count):
+        advise(api, advisory_id=f"A{i:03}")
+    seen, after = [], None
+    while True:
+        query = f"?limit={limit}" + (f"&after={after}" if after else "")
+        page = api.get("/exposures" + query, "ops")[1]
+        seen += page["exposures"]
+        assert len(page["exposures"]) == min(limit, count - len(seen) + len(page["exposures"]))
+        if not page["has_more"]:
+            break
+        assert len(page["exposures"]) == limit
+        after = f"d1/{page['exposures'][-1]['advisory_id']}"
+    assert len(seen) == count
+    default = api.get("/exposures", "ops")[1]
+    assert len(default["exposures"]) == min(count, 100)
+    assert default["has_more"] is (count > 100)
+
+
+# ---- plans: rules 3 and 4 against an independent account ----------------------------------
+
+def test_one_slot_plan_takes_the_only_closing_upgrade(api):
+    for v in ("1.0.0", "1.1.0"):
+        release(api, v)
+    advise(api, ranges=[{"introduced": "1.0.0", "fixed": "1.1.0"}])
+    scan(api, "d1", libz="1.0.0")
+    assert api.post("/plans", "ops", {"day": 0, "slots": 1})[1]["plan"]["upgrades"] == [
+        {"deployment_id": "d1", "package": "libz", "version": "1.1.0"}]
+
+
+def check_plan(svc: Service, day: int, slots: int, upgrades: list) -> None:
+    """Rules 3 and 4 of spec §1, computed from the service's export, not its planner."""
+    state = json.loads(svc.export())["state"]
+    deployments, advisories = state["deployments"], state["advisories"]
+    releases = {p: [parse_version(v) for v in vs] for p, vs in state["releases"].items()}
+
+    def inside(v, ranges):
+        return any((r["introduced"] is None or v >= parse_version(r["introduced"])) and
+                   (r["fixed"] is None or v < parse_version(r["fixed"])) for r in ranges)
+
+    assert len(upgrades) <= slots
+    done = set()
+    for u in upgrades:
+        d = deployments[u["deployment_id"]]
+        assert day % 7 in d["windows"]
+        running = d["packages"][u["package"]]
+        target = parse_version(u["version"])
+        assert target in releases[u["package"]] and target > parse_version(running)
+        assert (u["deployment_id"], u["package"]) not in done
+        done.add((u["deployment_id"], u["package"]))
+    if len(upgrades) < slots:
+        for deployment_id, held in state["open"].items():
+            d = deployments[deployment_id]
+            if day % 7 not in d["windows"]:
+                continue
+            for advisory_id, e in held.items():
+                if (deployment_id, e["package"]) in done:
+                    continue
+                running = parse_version(d["packages"][e["package"]])
+                closers = [v for v in releases[e["package"]] if v > running and
+                           not inside(v, advisories[advisory_id]["ranges"])]
+                assert not closers, (deployment_id, advisory_id, "left out of an underfull plan")
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_plans_keep_rules_3_and_4(tmp_path, seed):
+    rng = random.Random(seed)
+    teams = [{"team_id": f"t{i}", "token": f"team-{i}"} for i in range(3)]
+    deployments = [{"deployment_id": f"d{i:02}", "team_id": rng.choice(teams)["team_id"],
+                    "criticality": rng.randint(1, 5),
+                    "windows": sorted(rng.sample(range(7), rng.randint(1, 7)))}
+                   for i in range(rng.randint(3, 25))]
+    c = Client(Service())
+    assert c.call("POST", "/_test/reset", body={
+        "teams": teams, "deployments": deployments, "feed_token": "feed",
+        "scanner_token": "scanner", "ops_token": "ops"})[0] == 204
+    packages = [f"p{i}" for i in range(rng.randint(1, 5))]
+    versions = {p: sorted({(1, rng.randint(0, 3), rng.randint(0, 5)) for _ in range(6)})
+                for p in packages}
+    for p, vs in versions.items():
+        for v in vs:
+            assert c.post("/releases", "feed", {"package": p, "version": "%d.%d.%d" % v,
+                                                "day": 0})[0] == 201
+    for d in deployments:
+        running = {p: "%d.%d.%d" % rng.choice(versions[p]) for p in rng.sample(packages,
+                                                                            rng.randint(0, len(packages)))}
+        c.post(f"/deployments/{d['deployment_id']}/scans", "scanner", {
+            "day": 0, "packages": [{"package": p, "version": v} for p, v in running.items()]})
+    for i in range(rng.randint(1, 12)):
+        p = rng.choice(packages)
+        lo, hi = sorted(rng.sample(versions[p], 2)) if len(versions[p]) > 1 else (None, None)
+        ranges = [{"introduced": None if lo is None or rng.random() < 0.2 else "%d.%d.%d" % lo,
+                   "fixed": None if hi is None or rng.random() < 0.1 else "%d.%d.%d" % hi}]
+        assert c.post("/advisories", "feed", {
+            "advisory_id": f"A{i}", "package": p, "ranges": ranges,
+            "severity": rng.randint(0, 100), "likelihood": rng.randint(0, 1000),
+            "day": 0})[0] == 201
+    for day in range(7):
+        slots = rng.choice((0, 1, 2, 3, 5, 40))
+        plan = c.post("/plans", "ops", {"day": day, "slots": slots})[1]["plan"]
+        check_plan(c.svc, day, slots, plan["upgrades"])
+
+
+# ---- the objective (R25): grouped targets beat the starting policy -------------------------
+
+def test_default_planner_beats_the_starting_policy_on_shared_packages():
+    """Two advisories on one package: the starting policy moves to the oldest closer of the
+    heavier one, which the other still covers; the default closes both with one slot."""
+    results = {}
+    for name, policy in (("start", {"name": "baseline"}), ("default", None)):
+        c = Client(Service(policy=policy))
+        c.call("POST", "/_test/reset", body=FLEET)
+        for v in ("1.0.0", "1.1.0", "1.2.0"):
+            release(c, v)
+        advise(c, advisory_id="A1", severity=90, ranges=[{"introduced": "1.0.0",
+                                                          "fixed": "1.1.0"}])
+        advise(c, advisory_id="A2", severity=80, ranges=[{"introduced": "1.0.0",
+                                                          "fixed": "1.2.0"}])
+        scan(c, "d1", libz="1.0.0")
+        upgrades = c.post("/plans", "ops", {"day": 0, "slots": 1})[1]["plan"]["upgrades"]
+        scan(c, "d1", day=0, **{u["package"]: u["version"] for u in upgrades})
+        results[name] = c.get("/summary", "ops")[1]["risk"]
+    assert results == {"start": 3 * 80, "default": 0}
+
+
+def test_spare_slots_move_lagging_packages_to_their_newest_release(api):
+    """Nothing to close: a spare slot still upgrades a lagging package (rule 3 allows it),
+    to the newest release no advisory covers."""
+    for v in ("1.0.0", "1.1.0", "1.2.0"):
+        release(api, v)
+    advise(api, ranges=[{"introduced": "1.2.0", "fixed": None}])
+    scan(api, "d3", libz="1.0.0")
+    assert api.get("/exposures", "ops")[1]["exposures"] == []
+    assert api.post("/plans", "ops", {"day": 1, "slots": 2})[1]["plan"]["upgrades"] == [
+        {"deployment_id": "d3", "package": "libz", "version": "1.1.0"}]
