@@ -7,7 +7,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .core import Service
+from .core import Raw, Service
 from .store import Store
 
 MAX_BODY = 64 * 1024 * 1024
@@ -22,7 +22,12 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _answer(self, status: int, payload) -> None:
-        body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+        if payload is None:
+            body = b""
+        elif isinstance(payload, Raw):
+            body = bytes(payload)
+        else:
+            body = json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(status)
         if payload is not None:
             self.send_header("Content-Type", "application/json")

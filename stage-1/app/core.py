@@ -59,9 +59,16 @@ def empty_state() -> dict:
             "grants": [], "plans": {}, "day": 0, "idem": {}}
 
 
+def dump(state: dict) -> str:
+    return json.dumps(state, sort_keys=True, separators=(",", ":"))
+
+
 def checksum(state: dict) -> str:
-    return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":"))
-                          .encode("utf-8")).hexdigest()
+    return hashlib.sha256(dump(state).encode("utf-8")).hexdigest()
+
+
+class Raw(bytes):
+    """A response body already serialised as JSON."""
 
 
 class Service:  # pylint: disable=too-many-public-methods
@@ -504,10 +511,13 @@ class Service:  # pylint: disable=too-many-public-methods
             self.store.snapshot(self.state)
         return 204, None
 
-    def export(self) -> dict:
-        state = json.loads(json.dumps(self.state))
-        return {"format": EXPORT_FORMAT, "version": EXPORT_VERSION, "state": state,
-                "checksum": checksum(state)}
+    def export(self) -> Raw:
+        """The export document, serialised: the state is written once and its checksum is
+        taken over exactly that text."""
+        text = dump(self.state)
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return Raw(('{"format":%s,"version":%d,"checksum":"%s","state":%s}' % (
+            json.dumps(EXPORT_FORMAT), EXPORT_VERSION, digest, text)).encode("utf-8"))
 
     def import_(self, raw: bytes):
         document = parse_body(raw)

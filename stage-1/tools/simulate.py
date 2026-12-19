@@ -36,7 +36,7 @@ class InProcess:
         status, payload = self.svc.handle(*args)
         self.calls += 1
         self.slowest = max(self.slowest, time.perf_counter() - started)
-        return status, json.loads(json.dumps(payload)) if payload is not None else None
+        return status, (json.loads(payload) if isinstance(payload, bytes) else json.loads(json.dumps(payload))) if payload is not None else None
 
     def post(self, path, token, body, key):
         return self._timed("POST", path, {"authorization": f"Bearer {token}",

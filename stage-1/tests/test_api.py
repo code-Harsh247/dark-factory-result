@@ -37,7 +37,7 @@ class Client:
             headers["idempotency-key"] = f"k{next(KEYS)}" if key == "auto" else key
         data = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
         status, payload = self.svc.handle(method, path, headers, data)
-        return status, json.loads(json.dumps(payload)) if payload is not None else None
+        return status, (json.loads(payload) if isinstance(payload, bytes) else json.loads(json.dumps(payload))) if payload is not None else None
 
     def post(self, path, token, body, key="auto"):
         return self.call("POST", path, token, body, key)
@@ -385,9 +385,9 @@ def _busy(api):
 
 def test_restart_replays_journal(api):
     _busy(api)
-    before = api.svc.export()["state"]
+    before = json.loads(api.svc.export())["state"]
     again = Client(Service(Store(str(api.folder), sync=False)))
-    assert again.svc.export()["state"] == before
+    assert json.loads(again.svc.export())["state"] == before
     assert again.post("/plans", "ops", {"day": 3, "slots": 2}, key="P")[0] == 201
     assert code(again.post("/plans", "ops", {"day": 3, "slots": 2})) == (409, "already_planned")
     assert again.get("/deployments/d1", "t1-b")[0] == 200
@@ -398,7 +398,7 @@ def test_export_import(api, tmp_path):
     document = api.call("GET", "/_test/export")[1]
     other = Client(Service(Store(str(tmp_path / "other"), sync=False)))
     assert other.call("POST", "/_test/import", body=document)[0] == 204
-    assert other.svc.export()["state"] == api.svc.export()["state"]
+    assert json.loads(other.svc.export())["state"] == json.loads(api.svc.export())["state"]
     assert other.post("/plans", "ops", {"day": 3, "slots": 2}, key="P") == \
         api.post("/plans", "ops", {"day": 3, "slots": 2}, key="P")
     assert code(other.call("POST", "/_test/import", body={"hello": 1})) == \
