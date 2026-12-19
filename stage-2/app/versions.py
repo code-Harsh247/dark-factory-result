@@ -89,11 +89,17 @@ def _crane(text: str):
 _ORDERS = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
 
 
-@functools.lru_cache(maxsize=1 << 16)
-def order(ecosystem: str, text):
-    """The sort tuple of `text` as a version of `ecosystem`, or None when it is not one."""
-    if not isinstance(text, str) or len(text) > LONGEST or not text.isascii():
+def order(ecosystem, text):
+    """The sort tuple of `text` as a version of `ecosystem`, or None when it is not one.
+    Anything that is not a string, a list from a JSON body for one, is not a version."""
+    if not isinstance(ecosystem, str) or not isinstance(text, str) or len(text) > LONGEST \
+            or not text.isascii():
         return None
+    return _order(ecosystem, text)
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def _order(ecosystem: str, text: str):
     parse = _ORDERS.get(ecosystem)
     return None if parse is None else parse(text)
 

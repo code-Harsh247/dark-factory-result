@@ -64,7 +64,8 @@ ORDERED = {   # each list oldest first; spec stage 2 "Versions" and its examples
              "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.4.0-rc.2", "1.4.0", "2.0.0-rc.1", "2.0.0"],
     "heron": ["1.0.dev0", "1.0a1", "1.0a2", "1.0b1", "1.0rc1", "1.0", "1.0.post1", "1.0.post2",
               "1.1", "1.4.2", "2.0rc1", "2.0", "2.0.post3", "3.1.dev0", "9.0", "1!0.1", "1!0.3"],
-    "crane": ["0.9~rc1", "0.9", "0.9-1", "1.0~rc1-1", "1.0-1", "1.0-2", "1.0a", "1.0.1",
+    "crane": ["0.9~rc1", "0.9", "0.9-1", "1.0~rc1-1", "1.0-1", "1.0-2", "1.0A", "1.0Z", "1.0a",
+              "1.0aA", "1.0b", "1.0.1",
               "1.0+dfsg", "1.2", "1.2-3", "1.10+dfsg.1", "1:0.1", "2:0.9~rc1-1"],
 }
 SAME = [("heron", "2.0", "2.0.0"), ("heron", "2", "0!2.0.0.0"), ("heron", "1.0", "1.0.0.0.0"),
@@ -412,10 +413,19 @@ def test_a_stage_1_export_continues_here():
                 "ranges": [{"introduced": "1.0.0", "fixed": "1.1.0"}], "severity": 75,
                 "likelihood": 100, "day": 1}
     first = before.post("/advisories", "feed", advisory, key="adv-1")
-    before.post("/deployments/d1/scans", "scanner",
-                {"day": 2, "packages": [{"package": "libz", "version": "1.0.0"}]})
+    refused_scan = {"day": 1, "packages": [{"package": "libq", "version": "1.0.0"}]}
+    refused = before.post("/deployments/d2/scans", "scanner", refused_scan, key="scan-refused")
+    assert code(refused) == (409, "unknown_release")
+    before.post("/releases", "feed", {"package": "libq", "version": "1.0.0", "day": 1})
+    for d in ("d1", "d3"):
+        before.post(f"/deployments/{d}/scans", "scanner",
+                    {"day": 2, "packages": [{"package": "libz", "version": "1.0.0"}]})
+    before.post("/deployments/d3/scans", "scanner",           # d3's exposure closes
+                {"day": 2, "packages": [{"package": "libz", "version": "1.1.0"}]})
     planned = before.post("/plans", "ops", {"day": 2, "slots": 0}, key="plan-2")
     document = json.loads(old.export())
+    closed_before = document["state"]["closed"]
+    assert [(c["deployment_id"], c["advisory_id"]) for c in closed_before] == [("d3", "A1")]
 
     after = Client(Service())
     status, _ = after.call("POST", "/_test/import", raw=json.dumps(document).encode())
@@ -424,6 +434,12 @@ def test_a_stage_1_export_continues_here():
     assert after.post("/advisories", "feed", advisory, key="adv-1") == first
     assert after.post("/plans", "ops", {"day": 2, "slots": 0}, key="plan-2") == planned
     assert "ecosystem" not in first[1]["advisory"]
+    # a refusal is a completed response too: it repeats, though the scan would succeed now
+    assert after.post("/deployments/d2/scans", "scanner", refused_scan,
+                      key="scan-refused") == refused
+    # what stage 1 recorded as closed stays recorded, in plain
+    closed_after = json.loads(after.svc.export())["state"]["closed"]
+    assert closed_after == [{"ecosystem": "plain", **c} for c in closed_before]
     # and the quarter goes on, every package in plain
     rows = after.get("/exposures", "ops")[1]["exposures"]
     assert [(r["ecosystem"], r["package"], r["version"]) for r in rows] == \
@@ -470,3 +486,209 @@ def test_the_dashboard_is_served_without_a_token_and_loads_nothing_else(api):
         assert f'<option value="{value}">' in html
     assert "http://" not in html and "https://" not in html and "src=" not in html
     assert api.svc.handle("POST", "/dashboard", {}, b"")[0] == 405
+
+
+# ---- no input makes the service fail ---------------------------------------------------------
+
+ODD_VALUES = ([], {}, None, True, 1.5, -1, "", "x" * 300, [1], {"a": 1}, "1.0.0")
+
+
+def odd_bodies(body: dict):
+    """`body` with each field, and each field of a nested object or list entry, replaced by
+    each odd value in turn."""
+    for name, value in body.items():
+        for odd in ODD_VALUES:
+            yield {**body, name: odd}
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            for inner in value[0]:
+                for odd in ODD_VALUES:
+                    yield {**body, name: [{**value[0], inner: odd}]}
+
+
+@pytest.mark.parametrize("path, token, body", [
+    ("/releases", "feed", {"ecosystem": "heron", "package": "libz", "version": "1.0", "day": 0}),
+    ("/yanks", "feed", {"ecosystem": "heron", "package": "libz", "version": "1.0", "day": 0}),
+    ("/advisories", "feed", {"advisory_id": "A9", "ecosystem": "crane", "package": "libz",
+                             "ranges": [{"introduced": "1.0", "fixed": "2.0"}],
+                             "severity": 50, "likelihood": 10, "day": 0}),
+    ("/deployments/d1/scans", "scanner", {"day": 0, "packages": [
+        {"ecosystem": "heron", "package": "libz", "version": "1.0"}]}),
+    ("/freezes", "ops", {"deployment_id": "d1", "from": 0, "until": 1, "day": 0}),
+    ("/plans", "ops", {"day": 0, "slots": 1}),
+    ("/deployments/d1/changes", "ops", {"day": 0, "criticality": 2, "windows": [0]}),
+    ("/tokens", "ops", {"role": "feed", "token": "new-feed", "day": 0}),
+    ("/advisories/A1/exploited", "feed", {"day": 0}),
+])
+def test_odd_values_are_refused_not_failed(api, path, token, body):
+    release(api, "heron", "libz", "1.0")
+    advise(api, "heron", "libz", [{"introduced": None, "fixed": "2.0"}])
+    for odd in odd_bodies(body):
+        status, payload = api.post(path, token, odd)
+        assert status in (200, 201, 404, 409, 422), (odd, status, payload)
+    for raw in (b"[]", b"null", b"1", b'"x"', b"{", b"\xff"):
+        assert api.call("POST", path, token, raw=raw)[0] == 422, raw
+
+
+def test_crane_letters_keep_their_case(api):
+    release(api, "crane", "libz", "1.0A")
+    release(api, "crane", "libz", "1.0a")                 # another release: 201
+    assert code(api.post("/releases", "feed", {"ecosystem": "crane", "package": "libz",
+                                               "version": "0:1.0A-0", "day": 0})) == \
+        (409, "already_released")
+    assert api.post("/yanks", "feed", {"ecosystem": "crane", "package": "libz",
+                                       "version": "1.0a", "day": 0})[1]["yank"]["version"] == "1.0a"
+    assert order("crane", "1.0A") < order("crane", "1.0a")
+
+
+# ---- the dashboard in a script engine ----------------------------------------------------------
+
+NODE_HARNESS = r"""
+const [base, script] = [process.argv[2], require("fs").readFileSync(process.argv[3], "utf8")];
+class El {
+  constructor(attrs) { this.attrs = {...attrs}; this.children = []; this.hidden = false;
+    this._text = ""; this.value = ""; this.listeners = {}; this.className = ""; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(c) { this.children.push(c); return c; }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this._text + this.children.map(c => c.textContent).join(""); }
+  addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+  fire(t) { for (const f of this.listeners[t] || []) f({preventDefault() {}}); }
+}
+const ids = {}, tids = {};
+for (const id of ["token", "ecosystem", "error", "fleet", "login", "refresh"]) ids[id] = new El({id});
+ids.error.hidden = true; ids.fleet.hidden = true;
+for (const name of ["day", "open-exposures", "overdue", "exploited-open", "risk"])
+  tids["summary-" + name] = new El({});
+tids.exposures = new El({});
+const document = {
+  getElementById: id => ids[id],
+  querySelector: q => tids[/data-testid='([^']+)'/.exec(q)[1]],
+  createElement: tag => new El({tag}),
+};
+let inflight = 0;
+const urls = [];
+const fetchStub = (path, options) => {
+  inflight++; urls.push(path);
+  return fetch(base + path, options).finally(() => { inflight--; });
+};
+new Function("document", "fetch", script)(document, fetchStub);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function settle() { await sleep(5); while (inflight) await sleep(5); await sleep(20); }
+function snapshot(step) {
+  const rows = tids.exposures.children.map(row => {
+    const id = row.getAttribute("data-testid"), out = {id};
+    for (const cell of row.children) {
+      const t = cell.getAttribute("data-testid");
+      if (t) out[t.slice(id.length + 1)] = cell.textContent;
+    }
+    return out;
+  });
+  const summary = {};
+  for (const [k, v] of Object.entries(tids)) if (k.startsWith("summary-")) summary[k] = v.textContent;
+  return {step, fleet_shown: !ids.fleet.hidden, error_shown: !ids.error.hidden,
+          error: ids.error.textContent, summary, rows, urls: urls.splice(0)};
+}
+(async () => {
+  const out = [snapshot("loaded")];
+  const act = async (step, f) => { f(); await settle(); out.push(snapshot(step)); };
+  await act("team", () => { ids.token.value = "tok-t1"; ids.login.fire("submit"); });
+  await act("ops", () => { ids.token.value = "ops"; ids.login.fire("submit"); });
+  for (const eco of ["wren", "plain", "heron", "crane", ""])
+    await act("select " + eco, () => { ids.ecosystem.value = eco; ids.ecosystem.fire("change"); });
+  await act("select wren again", () => { ids.ecosystem.value = "wren"; ids.ecosystem.fire("change"); });
+  await act("refresh", () => { ids.token.value = "typed but not opened"; ids.refresh.fire("click"); });
+  await act("unknown", () => { ids.token.value = "nope"; ids.login.fire("submit"); });
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+def node_binary():
+    import shutil  # pylint: disable=import-outside-toplevel
+    found = shutil.which("node")
+    if found:
+        return found
+    try:
+        import playwright  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return None
+    for name in ("node.exe", "node"):
+        bundled = pathlib.Path(playwright.__file__).parent / "driver" / name
+        if bundled.is_file():
+            return str(bundled)
+    return None
+
+
+def test_the_dashboard_script_shows_what_the_service_answers(tmp_path):
+    """Runs the page's own script in Node against this service over HTTP: nothing before a
+    good open, an error for another token, and exactly the service's rows for each filter."""
+    import re  # pylint: disable=import-outside-toplevel
+    import subprocess  # pylint: disable=import-outside-toplevel
+    import threading  # pylint: disable=import-outside-toplevel
+    from app import dashboard  # pylint: disable=import-outside-toplevel
+    from app.main import Handler, Server  # pylint: disable=import-outside-toplevel
+    node = node_binary()
+    if node is None:
+        pytest.skip("no Node to run the dashboard script")
+    svc = Service()
+    c = Client(svc)
+    assert c.call("POST", "/_test/reset", body=FLEET)[0] == 204
+    for ecosystem, version in (("wren", "1.0.0"), ("plain", "1.0.0"), ("heron", "1.0")):
+        release(c, ecosystem, "libz", version)
+    for i in range(30):
+        for ecosystem in ("wren", "plain"):
+            assert advise(c, ecosystem, "libz", [{"introduced": None, "fixed": None}],
+                          advisory_id=f"{ecosystem[0].upper()}{i:02}",
+                          severity=95 if i % 3 else 30)[0] == 201
+    advise(c, "heron", "libz", [{"introduced": None, "fixed": None}], advisory_id="H00")
+    scan(c, "d1", ("wren", "libz", "1.0.0"), ("plain", "libz", "1.0.0"), ("heron", "libz", "1.0"))
+    scan(c, "d2", ("wren", "libz", "1.0.0+build.7"))
+    c.post("/advisories/W01/exploited", "feed", {"day": 3})
+    c.post("/plans", "ops", {"day": 9, "slots": 0})         # some exposures are overdue now
+    Handler.service = svc
+    server = Server(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        script = re.search(r"<script>(.*)</script>", dashboard.PAGE.decode("utf-8"), re.S)[1]
+        (tmp_path / "page.js").write_text(script, encoding="utf-8")
+        (tmp_path / "harness.js").write_text(NODE_HARNESS, encoding="utf-8")
+        done = subprocess.run([node, str(tmp_path / "harness.js"),
+                               f"http://127.0.0.1:{server.server_address[1]}",
+                               str(tmp_path / "page.js")],
+                              capture_output=True, text=True, timeout=60, check=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert done.returncode == 0, done.stderr
+    steps = {s["step"]: s for s in json.loads(done.stdout)}
+
+    def expected(ecosystem):
+        query = "?limit=50" + (f"&ecosystem={ecosystem}" if ecosystem else "")
+        rows = c.get(f"/exposures{query}", "ops")[1]["exposures"]
+        return [{"id": f"exposure-{e['deployment_id']}/{e['advisory_id']}",
+                 "package": f"{e['ecosystem']} {e['package']}", "version": e["version"],
+                 "due": str(e["fix_by"]),
+                 "state": "exploited" if e["exploited"] else "overdue" if e["overdue"] else "open"}
+                for e in rows]
+
+    summary = {f"summary-{k.replace('_', '-')}": str(v) for k, v in c.get("/summary", "ops")[1].items()}
+    for hidden in ("loaded", "team", "unknown"):
+        step = steps[hidden]
+        assert not step["fleet_shown"] and step["rows"] == [] and \
+            all(v == "" for v in step["summary"].values()), hidden
+    assert not steps["loaded"]["error_shown"]
+    for refused in ("team", "unknown"):
+        assert steps[refused]["error_shown"] and steps[refused]["error"].strip(), refused
+    assert steps["ops"]["fleet_shown"] and not steps["ops"]["error_shown"]
+    assert steps["ops"]["summary"] == summary
+    assert len(steps["ops"]["rows"]) == 50 and steps["ops"]["rows"] == expected("")
+    for ecosystem in ("wren", "plain", "heron", "crane", ""):
+        step = steps[f"select {ecosystem}"]
+        assert step["rows"] == expected(ecosystem), ecosystem
+        if ecosystem:
+            assert all(r["package"].startswith(ecosystem + " ") for r in step["rows"])
+    assert {r["state"] for r in steps["select wren"]["rows"]} == {"exploited", "overdue", "open"}
+    # refresh keeps the opened token and the chosen ecosystem
+    assert steps["refresh"]["rows"] == expected("wren") and steps["refresh"]["fleet_shown"]
+    assert all("ecosystem=wren" in u for u in steps["refresh"]["urls"] if u.startswith("/exposures"))
