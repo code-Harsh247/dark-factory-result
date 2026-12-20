@@ -1,0 +1,5 @@
+STAGE: 2
+STEP: verifier PASS on 61932e92 (CHECKS 66466c31); waiting for falsifier verdict
+COMMIT UNDER REVIEW: 61932e92173a654ed87d0ff61760187bb27d37ea
+OPEN FINDINGS: 1 (coerce-float-version)
+ROUNDS FAILED: 2
