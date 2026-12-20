@@ -529,6 +529,35 @@ def test_odd_values_are_refused_not_failed(api, path, token, body):
         assert api.call("POST", path, token, raw=raw)[0] == 422, raw
 
 
+NOT_TEXT = (1.5, 2.0, 0.5, 1e3, 1, 0, True, False, [], ["1.5"], {}, {"v": "1.5"})
+
+
+@pytest.mark.parametrize("ecosystem", ["plain", "wren", "heron", "crane"])
+def test_a_version_that_is_not_a_string_is_422(api, ecosystem):
+    """A JSON number (or any other non-string) is not version text, even where its decimal
+    spelling would be a version of the ecosystem: `1.5` is not the heron version "1.5"."""
+    release(api, ecosystem, "libz", {"plain": "1.0.0", "wren": "1.0.0"}.get(ecosystem, "1.0"))
+    def kept():
+        state = api.get("/_test/export", None)[1]["state"]
+        return {k: v for k, v in state.items() if k not in ("idem", "checksum")}
+    fleet_before = kept()
+    for odd in NOT_TEXT + (None,):
+        for path in ("/releases", "/yanks"):
+            assert code(api.post(path, "feed", {"ecosystem": ecosystem, "package": "libz",
+                                                "version": odd, "day": 0})) == \
+                (422, "validation_failed"), (path, odd)
+        assert code(scan(api, "d1", (ecosystem, "libz", odd))) == \
+            (422, "validation_failed"), ("scan", odd)
+    for odd in NOT_TEXT:
+        for bound in ("introduced", "fixed"):
+            ranges = [{"introduced": None, "fixed": None, bound: odd}]
+            assert code(advise(api, ecosystem, "libz", ranges, advisory_id="A7")) == \
+                (422, "validation_failed"), (bound, odd)
+    assert kept() == fleet_before                             # nothing refused was kept
+    if ecosystem in ("heron", "crane"):                       # the text itself is a version
+        release(api, ecosystem, "libz", "1.5", "2.0")
+
+
 def test_crane_letters_keep_their_case(api):
     release(api, "crane", "libz", "1.0A")
     release(api, "crane", "libz", "1.0a")                 # another release: 201
