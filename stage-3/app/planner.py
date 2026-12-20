@@ -33,7 +33,7 @@ from .versions import split_key
 
 DEFAULT = {"name": "bundle", "alpha": 0.25, "exploit": 0.0, "cap": 7, "span": 7, "behind": 3,
            "proactive": True, "free_join": True, "hazard": 0.0, "newest": True,
-           "nodes": 400}
+           "nodes": 400, "fewest": False, "proactive_sets": False}
 
 HIGHEST = "\U0010ffff"
 
@@ -447,6 +447,7 @@ def candidates(draft: Draft, value: Values, p: dict) -> list:
                 if worth <= 0:
                     continue
                 bundle = complete(draft, deployment_id, {key: (at, version)}, p["nodes"],
+                                  fewest=p["fewest"],
                                   rank=lambda k, a, _d=deployment_id: (-value(_d, k, a),))
                 if bundle is None:
                     continue
@@ -566,6 +567,25 @@ def _proactive(draft: Draft, p: dict) -> None:
         for d, key, at, version in members:
             if draft.fits(d, {key: (at, version)}):
                 draft.add(d, {key: (at, version)})
+            elif p["proactive_sets"] and not draft.moved(d, key):
+                found = _clean_set(draft, d, {key: (at, version)}, p)
+                if found is not None:
+                    draft.add(d, found)
+
+
+def _clean_set(draft: Draft, deployment_id: str, seed: dict, p: dict):
+    """A set holding `seed` that rule 3 lets join, moving every package to a release no
+    known advisory covers, newest first; or None."""
+    svc = draft.svc
+
+    def rank(key, at):
+        place = bisect.bisect_left(svc.sorted_releases[key], (at, ""))
+        return (1 if covering(svc, key, at) else 0, -place)
+
+    found = complete(draft, deployment_id, seed, p["nodes"], rank=rank)
+    if found is None or any(covering(svc, k, a) for k, (a, _) in found.items()):
+        return None
+    return found
 
 
 def _free_joins(draft: Draft) -> None:

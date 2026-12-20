@@ -156,3 +156,43 @@ def test_dashboard_page_and_stage_2_state_survive_a_kill(server):
         plan = post(c, "/plans", "ops", {"day": 0, "slots": 1}, "p0").json()["plan"]
         moved = sorted((u["deployment_id"], u["version"]) for u in plan["upgrades"])
         assert moved == [("d0", "1.1"), ("d2", "1.1")]      # d1 is frozen; 1.2 is yanked
+
+
+def test_requirements_and_the_past_survive_a_kill(server):
+    proc, url = server
+    wren = {"ecosystem": "wren"}
+    with httpx.Client(base_url=url, timeout=10) as c:
+        assert c.post("/_test/reset", json=FLEET).status_code == 204
+        for i, (package, version, requires) in enumerate((
+                ("libz", "1.0.0", []), ("libz", "1.1.0", []),
+                ("api", "1.0.0", [{"package": "libz", "range": {"introduced": None,
+                                                                "fixed": "1.1.0"}}]),
+                ("api", "2.0.0", [{"package": "libz", "range": {"introduced": "1.1.0",
+                                                                "fixed": None}}]))):
+            answer = post(c, "/releases", "feed", {**wren, "package": package,
+                                                   "version": version, "day": 0,
+                                                   "requires": requires}, f"r{i}")
+            assert answer.status_code == 201 and answer.json()["release"]["requires"] == requires
+        assert post(c, "/deployments/d0/scans", "scanner", {"day": 1, "packages": [
+            {**wren, "package": "api", "version": "1.0.0"},
+            {**wren, "package": "libz", "version": "1.0.0"}]}, "s1").status_code == 200
+        assert post(c, "/advisories", "feed", {
+            **wren, "advisory_id": "A1", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "1.1.0"}], "severity": 80,
+            "likelihood": 10, "day": 2}, "a1").status_code == 201
+        assert post(c, "/deployments/d0/changes", "ops", {"day": 3, "criticality": 1},
+                    "c1").status_code == 200
+        ops = {"Authorization": "Bearer ops"}
+        before = [c.get(f"{path}?as_of={day}", headers=ops).json()
+                  for day in range(4) for path in ("/exposures", "/summary", "/deployments/d0")]
+        assert before[3]["exposures"] == [] and before[6]["exposures"][0]["via"] == ["api"]
+    if proc is not None:
+        proc.kill()
+        proc.start()
+    with httpx.Client(base_url=url, timeout=10) as c:
+        after = [c.get(f"{path}?as_of={day}", headers=ops).json()
+                 for day in range(4) for path in ("/exposures", "/summary", "/deployments/d0")]
+        assert after == before
+        plan = post(c, "/plans", "ops", {"day": 7, "slots": 2}, "p7").json()["plan"]
+        assert sorted((u["package"], u["version"]) for u in plan["upgrades"]) == [
+            ("api", "2.0.0"), ("libz", "1.1.0")]

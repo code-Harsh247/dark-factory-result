@@ -77,6 +77,8 @@ def one(args, seed: int) -> tuple:
     if args.size == "largest":
         big = world.largest(args.profile) if args.stage >= 3 else world.largest()
         sizes = {k: big[k] for k in ("deployments", "teams", "packages", "advisories", "days")}
+    elif args.size == "small":
+        sizes = {"deployments": 30, "teams": 4, "packages": 30, "advisories": 100, "days": 45}
     if args.stage >= 3:
         sizes["profile"] = args.profile
     quarter = world.make_quarter(seed, **sizes)
@@ -101,7 +103,7 @@ def main() -> int:
     parser.add_argument("--world", required=True)
     parser.add_argument("--seeds", default="1-5")
     parser.add_argument("--policy", default="{}")
-    parser.add_argument("--size", default="default", choices=("default", "largest"))
+    parser.add_argument("--size", default="default", choices=("default", "largest", "small"))
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--slots", type=int, default=None, help="override every day's slots")
     parser.add_argument("--stage", type=int, default=3)

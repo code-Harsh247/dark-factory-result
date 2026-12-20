@@ -1,7 +1,7 @@
 """Play one simulated quarter against a running service over HTTP and audit it.
 
-    python tools/http_quarter.py --world <folder holding world_2.py> --url http://127.0.0.1:18080 \
-        --seed 3 [--restart-container NAME --restart-day 40] [--size largest] [--stage 2]
+    python tools/http_quarter.py --world <folder holding world_3.py> --url http://127.0.0.1:18080 \
+        --seed 3 [--restart-container NAME --restart-day 40] [--size largest] [--stage 3]
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def main() -> int:
     parser.add_argument("--size", default="default", choices=("default", "largest"))
     parser.add_argument("--restart-container")
     parser.add_argument("--restart-day", type=int, default=30)
-    parser.add_argument("--stage", type=int, default=2)
+    parser.add_argument("--stage", type=int, default=3)
     args = parser.parse_args()
     sys.path.insert(0, args.world)
     world = importlib.import_module(f"world_{args.stage}")
