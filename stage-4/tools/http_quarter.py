@@ -1,7 +1,8 @@
 """Play one simulated quarter against a running service over HTTP and audit it.
 
-    python tools/http_quarter.py --world <folder holding world_3.py> --url http://127.0.0.1:18080 \
-        --seed 3 [--restart-container NAME --restart-day 40] [--size largest] [--stage 3]
+    python tools/http_quarter.py --world <folder holding world_4.py> --url http://127.0.0.1:18080 \
+        --seed 3 [--restart-container NAME --restart-day 40] [--size largest] [--stage 4] \
+        [--profile interrupted]
 """
 from __future__ import annotations
 
@@ -20,11 +21,19 @@ def main() -> int:
     parser.add_argument("--size", default="default", choices=("default", "largest"))
     parser.add_argument("--restart-container")
     parser.add_argument("--restart-day", type=int, default=30)
-    parser.add_argument("--stage", type=int, default=3)
+    parser.add_argument("--stage", type=int, default=4)
+    parser.add_argument("--profile", default="standard",
+                        help="from stage 3 on: standard, shared, staggered or (stage 4) "
+                             "interrupted")
     args = parser.parse_args()
     sys.path.insert(0, args.world)
     world = importlib.import_module(f"world_{args.stage}")
-    sizes = world.largest() if args.size == "largest" else {}
+    sizes = {}
+    if args.size == "largest":
+        sizes = world.largest(args.profile) if args.stage >= 3 else world.largest()
+        sizes = {k: sizes[k] for k in ("deployments", "teams", "packages", "advisories", "days")}
+    if args.stage >= 3:
+        sizes["profile"] = args.profile
     quarter = world.make_quarter(args.seed, **sizes)
     http = world.Http(args.url)
     played = world.World(quarter, http, args.stage)

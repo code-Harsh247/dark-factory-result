@@ -417,6 +417,27 @@ def test_a_plan_is_not_carried_out_until_a_scan_says_so(api):
     assert moved(api.post("/plans", "ops", {"day": 2, "slots": 2})) == [("lo", "1.1.0")]
 
 
+def test_a_team_that_carried_out_none_of_its_upgrades_waits_its_turn(api):
+    assert api.call("POST", "/_test/reset", body={
+        **FLEET, "deployments": [
+            {"deployment_id": d, "team_id": team, "criticality": criticality,
+             "windows": [0, 1, 2, 3, 4, 5, 6]}
+            for d, team, criticality in (("a1", "t1", 5), ("a2", "t1", 5), ("b1", "t2", 1))]})[0] \
+        == 204
+    for version in ("1.0.0", "1.1.0"):
+        release(api, version)
+    advise(api, severity=60)
+    for d in ("a1", "a2", "b1"):
+        ok(scan(api, d, 0, libz="1.0.0"))
+    assert moved(api.post("/plans", "ops", {"day": 1, "slots": 2})) == [("a1", "1.1.0"),
+                                                                       ("a2", "1.1.0")]
+    # neither upgrade is reported: team t1 seems unable to carry out upgrades for now
+    assert moved(api.post("/plans", "ops", {"day": 2, "slots": 1})) == [("b1", "1.1.0")]
+    ok(scan(api, "a1", 3, libz="1.1.0"))
+    release(api, "1.0.0", package="other", day=3)
+    assert moved(api.post("/plans", "ops", {"day": 3, "slots": 1})) == [("a2", "1.1.0")]
+
+
 # ---- restarts, exports and imports ----------------------------------------------------------
 
 def stage_4_history(api):

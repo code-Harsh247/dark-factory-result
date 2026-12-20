@@ -22,6 +22,15 @@ fills the slots greedily by value per slot. A slot is either one plain upgrade, 
 (package, version) group carrying every deployment it improves on its own, or one set
 together with the slots its companions need. `factory/stage-3/attempts.md` records how
 these choices were measured.
+
+Stage 4: an exposure accepted on a day weighs nothing on that day, and rule 4 and the
+starting policy leave it out. A planned upgrade is carried out only when a scan says so, and
+a team may fail to carry one out. So yesterday's planned upgrades that no scan has reported
+count at half their value (`unreported`). A team that got at least two upgrades on its
+latest plan of the last three days, and has reported none, counts at a tenth (`silent`),
+because whole teams are sometimes unable to upgrade for several days. Unflagged advisories
+carry the exploitation `hazard`, since flags may come days after exploitation begins.
+`factory/stage-4/attempts.md` records how these were measured.
 """
 from __future__ import annotations
 
@@ -29,11 +38,12 @@ import bisect
 import math
 
 from .rules import EXPLOITED, OVERDUE, fix_by, inside, weight
-from .versions import split_key
+from .versions import key_of, order, split_key
 
 DEFAULT = {"name": "bundle", "alpha": 0.25, "exploit": 0.0, "cap": 7, "span": 7, "behind": 3,
-           "proactive": True, "free_join": True, "hazard": 0.0, "newest": True,
-           "nodes": 400, "fewest": False, "proactive_sets": False}
+           "proactive": True, "free_join": True, "hazard": 0.5, "newest": True,
+           "nodes": 400, "fewest": False, "proactive_sets": False,
+           "silent": 0.1, "silent_min": 2, "silent_days": 3, "unreported": 0.5}
 
 HIGHEST = "\U0010ffff"
 
@@ -386,6 +396,46 @@ def _value(criticality, advisory, due, day, horizon, exploit, hazard=0.0,  # pyl
     return total
 
 
+def silent(svc, day: int, p: dict) -> set:
+    """Teams that seem unable to carry out upgrades for now (stage 4, "Upgrades that fail"):
+    on the latest plan of the last `silent_days` days that gave the team upgrades, it got at
+    least `silent_min` and none of them has been reported by a scan since."""
+    if p["silent"] >= 1:
+        return set()
+    s = svc.state
+    decided: dict = {}
+    for back in range(1, p["silent_days"] + 1):
+        plan = s["plans"].get(str(day - back))
+        if plan is None:
+            continue
+        done: dict = {}
+        for u in plan["upgrades"]:
+            deployment = s["deployments"][u["deployment_id"]]
+            key = key_of(u["ecosystem"], u["package"])
+            running = deployment["packages"].get(key)
+            done.setdefault(deployment["team_id"], []).append(
+                running is not None and
+                order(u["ecosystem"], running) >= order(u["ecosystem"], u["version"]))
+        for team, reported in done.items():
+            decided.setdefault(team, len(reported) >= p["silent_min"] and not any(reported))
+    return {team for team, quiet in decided.items() if quiet}
+
+
+def unreported(svc, day: int) -> set:
+    """(deployment, key) of yesterday's planned upgrades that no scan has reported yet: each
+    either failed or is reported late."""
+    s = svc.state
+    plan = s["plans"].get(str(day - 1))
+    found = set()
+    for u in plan["upgrades"] if plan else ():
+        key = key_of(u["ecosystem"], u["package"])
+        running = s["deployments"][u["deployment_id"]]["packages"].get(key)
+        if running is not None and \
+                order(u["ecosystem"], running) < order(u["ecosystem"], u["version"]):
+            found.add((u["deployment_id"], key))
+    return found
+
+
 class Values:
     """What moving a package on a deployment to a version is worth today: the weight of the
     exposures it closes less the weight of those it opens, over the policy's horizon,
@@ -397,6 +447,8 @@ class Values:
         self.worth: dict = {}
         self.memo: dict = {}
         self.held: dict = {}
+        self.silent = silent(svc, day, p)
+        self.unreported = unreported(svc, day) if p["unreported"] < 1 else set()
 
     def _deployment(self, deployment_id: str):
         if deployment_id not in self.scale:
@@ -404,7 +456,10 @@ class Values:
             wait = next_window(self.svc, deployment_id, deployment["windows"], self.day,
                                self.p["cap"])
             horizon = self.p["span"] or wait
-            self.scale[deployment_id] = (wait ** self.p["alpha"] / horizon, horizon)
+            scale = wait ** self.p["alpha"] / horizon
+            if deployment["team_id"] in self.silent:
+                scale *= self.p["silent"]
+            self.scale[deployment_id] = (scale, horizon)
         return self.scale[deployment_id]
 
     def _worth(self, deployment_id: str, advisory_id: str) -> float:
@@ -433,6 +488,8 @@ class Values:
             now = sum(self._worth(deployment_id, a) for a in held)
             later = sum(self._worth(deployment_id, a) for a in covering(self.svc, key, at))
             scale, _ = self._deployment(deployment_id)
+            if (deployment_id, key) in self.unreported:
+                scale *= self.p["unreported"]
             self.memo[memo_key] = (now - later) * scale
         return self.memo[memo_key]
 
