@@ -190,6 +190,30 @@ def test_a_bad_requirement_is_refused(api, requires):
     assert api.post("/releases", "feed", body)[0] == 201          # nothing was kept
 
 
+LONGEST_NAME = "b" + "-9" * 31 + "z"          # 64 characters, the longest package name
+
+
+@pytest.mark.parametrize("ecosystem,version,fixed", [
+    ("plain", "1.0.0", "9.0.0"), ("wren", "1.0.0", "9.0.0"), ("heron", "1.0", "9.0"),
+    ("crane", "1.0-1", "9.0-1")])
+def test_a_requirement_names_any_valid_package_up_to_64_characters(api, ecosystem, version,
+                                                                   fixed):
+    assert len(LONGEST_NAME) == 64
+    names = ["a", "0", "9-", "a--b", "x" * 63, "b" * 64, LONGEST_NAME]
+    rows = [needs(name) for name in names]
+    assert release(api, "app", version, rows, ecosystem=ecosystem)["requires"] == rows
+    for i, bad in enumerate(["b" * 65, "-a", "", "A", "a_b", "a.b", " a", "é"]):
+        body = {"ecosystem": ecosystem, "package": f"app{i}", "version": version, "day": 0,
+                "requires": [needs(bad)]}
+        assert code(api.post("/releases", "feed", body)) == (422, "validation_failed"), bad
+    # the 64-character package can be released, run and reached through the requirement
+    release(api, LONGEST_NAME, version, ecosystem=ecosystem)
+    scan(api, "d1", {"app": version, LONGEST_NAME: version}, ecosystem=ecosystem)
+    advise(api, LONGEST_NAME, fixed, ecosystem=ecosystem)
+    rows = api.get("/exposures", "ops")[1]["exposures"]
+    assert [(r["package"], r["via"]) for r in rows] == [(LONGEST_NAME, ["app"])]
+
+
 def test_ten_requirements_are_allowed(api):
     rows = [needs(f"p{i}") for i in range(10)]
     assert release(api, "app", "1.0.0", rows)["requires"] == rows
