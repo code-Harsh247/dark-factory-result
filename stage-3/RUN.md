@@ -1,7 +1,7 @@
 # Exposure — stage 3
 
 An HTTP service in Python 3.12 that uses only the standard library. It needs no setup and no
-network at run time. Stage 3 adds three things:
+network at run time. Stage 3 adds the following:
 - releases can say which versions of other packages they require;
 - exposures name the top-level packages that bring them in (`via`);
 - plans keep every requirement holding;
