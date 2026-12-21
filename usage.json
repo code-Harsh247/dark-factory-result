@@ -1,0 +1,33 @@
+{
+  "workspace": "C:\\band-work\\judged-result-2",
+  "sessions": 8,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 316,
+      "cache_write": 2204802,
+      "cache_read": 21296871,
+      "output": 170127,
+      "first": "2026-12-19T08:41:46.926Z",
+      "last": "2026-12-21T06:29:06.044Z",
+      "sessions": 2
+    },
+    "claude-opus-5-5": {
+      "input": 1424,
+      "cache_write": 2602532,
+      "cache_read": 138864884,
+      "output": 715003,
+      "first": "2026-12-19T08:41:51.152Z",
+      "last": "2026-12-21T06:29:13.206Z",
+      "sessions": 2
+    },
+    "gpt-6.2-sol": {
+      "input": 4935411,
+      "cache_write": 0,
+      "cache_read": 169237697,
+      "output": 199452,
+      "first": "2026-12-19T08:41:44.899Z",
+      "last": "2026-12-21T06:29:10.106Z",
+      "sessions": 4
+    }
+  }
+}
