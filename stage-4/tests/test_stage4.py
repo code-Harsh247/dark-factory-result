@@ -115,6 +115,17 @@ def test_amendment_requests_are_checked_before_they_change_anything(libz):
                  {"day": -1, "severity": 60}, {"day": 1.0, "severity": 60}, [], "x"):
         assert code(libz.post("/advisories/A1/amendments", "feed", body)) \
             == (422, "validation_failed"), body
+    # each field is checked whatever else the amendment carries
+    good_ranges = [{"introduced": None, "fixed": "1.2.0"}]
+    for severity in (101, -1, "60", 60.0, True, None):
+        body = {"day": 1, "ranges": good_ranges, "severity": severity}
+        assert code(libz.post("/advisories/A1/amendments", "feed", body)) \
+            == (422, "validation_failed"), body
+    for ranges in ([], None, [{"introduced": "1.0", "fixed": None}], [{"introduced": None}],
+                   [{"introduced": "1.2.0", "fixed": "1.1.0"}], "1.0.0"):
+        body = {"day": 1, "ranges": ranges, "severity": 60}
+        assert code(libz.post("/advisories/A1/amendments", "feed", body)) \
+            == (422, "validation_failed"), body
     for body in ({}, {"day": 1, "severity": 60}, {"day": "1"}, {"day": None}):
         assert code(libz.post("/advisories/A1/withdrawal", "feed", body)) \
             == (422, "validation_failed"), body
@@ -217,6 +228,16 @@ def test_an_exploit_flag_may_say_since_when(libz):
     advise(libz, "A3", day=6)
     assert ok(libz.post("/advisories/A3/exploited", "feed", {"day": 7})) \
         ["advisory"]["exploited_day"] == 7
+
+
+def test_an_exploit_since_day_0_is_day_0(libz):
+    flagged = ok(libz.post("/advisories/A1/exploited", "feed", {"day": 1, "since": 0}))
+    assert flagged["advisory"]["exploited_day"] == 0
+    assert ok(libz.get("/advisories/A1", "ops"))["advisory"]["exploited_day"] == 0
+    assert [r["exploited"] for r in rows(libz, "as_of=0")] == [True]
+    assert summary(libz, "as_of=0")["exploited_open"] == 1
+    restarted = Client(Service(Store(str(libz.folder), sync=False)))
+    assert ok(restarted.get("/advisories/A1", "ops"))["advisory"]["exploited_day"] == 0
 
 
 # ---- late scans -----------------------------------------------------------------------------
