@@ -1,0 +1,5 @@
+tests
+tools
+data
+**/__pycache__
+*.md
